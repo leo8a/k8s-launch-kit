@@ -32,6 +32,7 @@ import (
 	"github.com/nvidia/k8s-launch-kit/pkg/networkoperatorplugin/preflight"
 	"github.com/nvidia/k8s-launch-kit/pkg/profiles"
 	"github.com/nvidia/k8s-launch-kit/pkg/ui"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
@@ -340,13 +341,12 @@ func applyBundleWithInstaller(ctx context.Context, kubeClient client.Client, art
 
 			// Pre-apply Get: capture the existing object's
 			// generation so we can tell post-apply whether
-			// the spec changed. Failure = brand-new object;
-			// preApplyGen stays 0 and post-apply gen >= 1
-			// will trip the spec-changed branch.
+			// the spec changed.
 			var preApplyGen int64
 			pre := &unstructured.Unstructured{}
 			pre.SetGroupVersionKind(obj.GroupVersionKind())
-			if err := kubeClient.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}, pre); err == nil {
+			preErr := kubeClient.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}, pre)
+			if preErr == nil {
 				preApplyGen = pre.GetGeneration()
 			}
 
@@ -380,10 +380,7 @@ func applyBundleWithInstaller(ctx context.Context, kubeClient client.Client, art
 				}
 			}
 
-			am := appliedManifest{desired: obj}
-			if applied.GetGeneration() > preApplyGen && crstate.NeedsObservationGate(obj.GroupVersionKind()) {
-				am.awaitObservationAfterRV = applied.GetResourceVersion()
-			}
+			am := appliedManifest{desired: obj, awaitObservationAfterRV: observationGateRV(obj, applied, preApplyGen, apierrors.IsNotFound(preErr))}
 			appliedOthers = append(appliedOthers, am)
 		}
 		uiOutput.Success("Applied %d additional manifest(s)", len(appliedOthers))
@@ -467,12 +464,12 @@ func applyAndWait(ctx context.Context, c client.Client, registry *crstate.Regist
 
 	// Pre-apply observation: capture the object's current
 	// generation so we can detect whether the apply changed the
-	// spec or was idempotent. Failure to read = treat as
-	// "first-time apply" (preApplyGen=0).
+	// spec or was idempotent.
 	var preApplyGen int64
 	pre := &unstructured.Unstructured{}
 	pre.SetGroupVersionKind(obj.GroupVersionKind())
-	if err := c.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}, pre); err == nil {
+	preErr := c.Get(ctx, client.ObjectKey{Namespace: obj.GetNamespace(), Name: obj.GetName()}, pre)
+	if preErr == nil {
 		preApplyGen = pre.GetGeneration()
 	}
 
@@ -496,15 +493,8 @@ func applyAndWait(ctx context.Context, c client.Client, registry *crstate.Regist
 		return nil
 	}
 
-	// applyUnstructured does a server-side apply that returns the
-	// server-decided object on `applied`. Its current resourceVersion
-	// is "the version right after our apply". If the spec changed
-	// AND this Kind's validator reads .status from the CR itself
-	// (vs from companion CRs), any subsequent live RV != this
-	// value means the controller has written status since.
-	awaitObservationAfterRV := ""
-	if applied.GetGeneration() > preApplyGen && crstate.NeedsObservationGate(obj.GroupVersionKind()) {
-		awaitObservationAfterRV = applied.GetResourceVersion()
+	awaitObservationAfterRV := observationGateRV(obj, applied, preApplyGen, apierrors.IsNotFound(preErr))
+	if awaitObservationAfterRV != "" {
 		log.Log.V(1).Info("Spec changed; gating poll on controller observation",
 			"kind", obj.GetKind(), "name", obj.GetName(),
 			"preApplyGeneration", preApplyGen,
@@ -512,6 +502,20 @@ func applyAndWait(ctx context.Context, c client.Client, registry *crstate.Regist
 			"appliedResourceVersion", awaitObservationAfterRV)
 	}
 	return pollUntilTerminal(ctx, c, registry, obj, label, awaitObservationAfterRV, cfg, platform)
+}
+
+// observationGateRV returns the resourceVersion after an apply that changed an
+// existing object's spec, when the Kind's validator reads the CR's own status.
+// Any later live resourceVersion means the controller wrote status since.
+// A created object has no earlier status that could look terminal, and its
+// validators treat missing status as in progress. Gating it could also wait
+// forever on OpenShift, where l8k's UID-binding write can follow the
+// controller's only status write.
+func observationGateRV(obj, applied *unstructured.Unstructured, preApplyGen int64, created bool) string {
+	if created || applied.GetGeneration() <= preApplyGen || !crstate.NeedsObservationGate(obj.GroupVersionKind()) {
+		return ""
+	}
+	return applied.GetResourceVersion()
 }
 
 // pollUntilTerminal polls the registry's Validator for obj until it

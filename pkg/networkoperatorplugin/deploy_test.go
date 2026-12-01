@@ -79,6 +79,34 @@ func TestOpenShiftPolicyReadinessPreservesObservationGate(t *testing.T) {
 	}
 }
 
+func TestObservationGateRV(t *testing.T) {
+	gated := schema.GroupVersionKind{Group: "configuration.net.nvidia.com", Version: "v1alpha1", Kind: "NicConfigurationTemplate"}
+	ungated := schema.GroupVersionKind{Group: "nv-ipam.nvidia.com", Version: "v1alpha1", Kind: "IPPool"}
+	for _, tc := range []struct {
+		name        string
+		gvk         schema.GroupVersionKind
+		preApplyGen int64
+		appliedGen  int64
+		created     bool
+		want        string
+	}{
+		{name: "created object has no stale status to wait out", gvk: gated, appliedGen: 1, created: true},
+		{name: "changed existing spec waits for the controller", gvk: gated, preApplyGen: 1, appliedGen: 2, want: "42"},
+		{name: "idempotent apply", gvk: gated, preApplyGen: 2, appliedGen: 2},
+		{name: "kind without own status", gvk: ungated, preApplyGen: 1, appliedGen: 2},
+		{name: "unreadable pre-apply state stays gated", gvk: gated, appliedGen: 1, want: "42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := &unstructured.Unstructured{}
+			obj.SetGroupVersionKind(tc.gvk)
+			applied := obj.DeepCopy()
+			applied.SetGeneration(tc.appliedGen)
+			applied.SetResourceVersion("42")
+			assert.Equal(t, tc.want, observationGateRV(obj, applied, tc.preApplyGen, tc.created))
+		})
+	}
+}
+
 func TestManifestRetryableErrorTimeout(t *testing.T) {
 	interfaceTemplate := &unstructured.Unstructured{}
 	interfaceTemplate.SetGroupVersionKind(schema.GroupVersionKind{

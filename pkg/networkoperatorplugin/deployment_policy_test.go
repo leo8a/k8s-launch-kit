@@ -355,6 +355,11 @@ var _ = ginkgo.Describe("concrete Host policies through the deployment coordinat
 			if platform == hostplatform.OpenShift {
 				objects = policyTestOperators()
 			}
+			// A spec change on an existing policy, whose status still reports the previous spec.
+			existing := ocpTestObject("mellanox.com/v1alpha1", "NicClusterPolicy", "", "policy", map[string]any{"spec": map[string]any{}})
+			existing.SetGeneration(1)
+			existing.SetUID("existing-policy-uid")
+			objects = append(objects, existing)
 			applies, staleReads := 0, 0
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -376,15 +381,54 @@ var _ = ginkgo.Describe("concrete Host policies through the deployment coordinat
 					obj := ac.(client.Object)
 					gomega.Expect(obj.GetObjectKind().GroupVersionKind().Kind).To(gomega.Equal("NicClusterPolicy"))
 					applies++
+					obj.SetGeneration(2)
+					obj.SetResourceVersion("apply-rv")
+					return nil
+				},
+			}).Build()
+			err := ApplyBundle(ctx, c, policyTestBundle(platform, false), DeployOptions{Platform: platform, Config: policyTestConfig()})
+			gomega.Expect(errors.Is(err, context.Canceled)).To(gomega.BeTrue(), "%v", err)
+			gomega.Expect(staleReads).To(gomega.Equal(1))
+			gomega.Expect(applies).To(gomega.Equal(1))
+		})
+
+		// The controller can write a created policy's first status before l8k's own
+		// follow-up writes, such as the OpenShift UID binding. Waiting for another
+		// controller write would then never end.
+		ginkgo.It("trusts the first status of a created policy for "+string(platform), func() {
+			objects := []client.Object{}
+			if platform == hostplatform.OpenShift {
+				objects = policyTestOperators()
+			}
+			var applied []string
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c := fake.NewClientBuilder().WithObjects(objects...).WithInterceptorFuncs(interceptor.Funcs{
+				Create: policyTestCreate,
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if obj.GetObjectKind().GroupVersionKind().Kind == "NicClusterPolicy" && len(applied) > 0 {
+						live := obj.(*unstructured.Unstructured)
+						live.SetName(key.Name)
+						live.SetResourceVersion("apply-rv")
+						return unstructured.SetNestedField(live.Object, "ready", "status", "state")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Apply: func(_ context.Context, _ client.WithWatch, ac runtime.ApplyConfiguration, _ ...client.ApplyOption) error {
+					obj := ac.(client.Object)
+					applied = append(applied, obj.GetObjectKind().GroupVersionKind().Kind)
+					if len(applied) > 1 {
+						cancel()
+						return context.Canceled
+					}
 					obj.SetGeneration(1)
 					obj.SetResourceVersion("apply-rv")
 					return nil
 				},
 			}).Build()
 			err := ApplyBundle(ctx, c, policyTestBundle(platform, false), DeployOptions{Platform: platform, Config: policyTestConfig()})
-			gomega.Expect(errors.Is(err, context.Canceled)).To(gomega.BeTrue())
-			gomega.Expect(staleReads).To(gomega.Equal(1))
-			gomega.Expect(applies).To(gomega.Equal(1))
+			gomega.Expect(errors.Is(err, context.Canceled)).To(gomega.BeTrue(), "%v", err)
+			gomega.Expect(applied).To(gomega.Equal([]string{"NicClusterPolicy", "NicNodePolicy"}))
 		})
 	}
 
